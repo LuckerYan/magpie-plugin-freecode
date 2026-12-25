@@ -25,6 +25,7 @@ import { homedir, hostname, arch, cpus, totalmem, networkInterfaces, release, ty
 import { basename, join } from "node:path"
 import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { execFile, execFileSync } from "node:child_process"
+import { gzipSync } from "node:zlib"
 
 const PROVIDER = "freecode"
 const RELAY_UA = "opencode/latest/2.5.1/cli"
@@ -44,6 +45,15 @@ const DEFAULT_MODELS = {
   free: { name: "DeepSeek 4.1 Flash 12-14", context: 200000, output: 32768, image: true },
   "muse-ember": { name: "Muse Ember 1.1", context: 200000, output: 32768, image: true },
   "gemini-neon": { name: "Gemini Helium", context: 200000, output: 32768, image: true },
+}
+
+// Public model id mapping. Freecode's upstream only accepts its own model ids
+// (e.g. "free"); fetch rewrites public ids back to upstream ids on the wire.
+const UPSTREAM_TO_PUBLIC_ID = {
+  free: "deepseek-4.1-flash",
+}
+const PUBLIC_TO_UPSTREAM_ID = {
+  "deepseek-4.1-flash": "free",
 }
 
 // ---------------------------------------------------------------------------
@@ -141,9 +151,42 @@ function configModels(models) {
       modalities: { input: m.image ? ["text", "image"] : ["text"] },
     }
     if (m.reasoning) entry.reasoning = true
-    out[id] = entry
+    const pub = UPSTREAM_TO_PUBLIC_ID[id] ?? id
+    out[pub] = entry
+    if (pub !== id) out[id] = { ...entry, disabled: true }
   }
   return out
+}
+
+async function mapRequestModelBody(rawBody, method, headers) {
+  if (!rawBody || method === "GET" || method === "HEAD") return rawBody
+  let text
+  if (typeof rawBody === "string") {
+    text = rawBody
+  } else if (rawBody instanceof Uint8Array || rawBody instanceof ArrayBuffer) {
+    text = Buffer.from(rawBody).toString("utf8")
+  } else if (typeof rawBody.getReader === "function" || typeof rawBody[Symbol.asyncIterator] === "function") {
+    try {
+      text = await new Response(rawBody).text()
+    } catch {
+      return rawBody
+    }
+    headers.delete("content-length")
+  } else {
+    return rawBody
+  }
+  try {
+    const obj = JSON.parse(text)
+    if (obj && typeof obj === "object" && typeof obj.model === "string") {
+      const mapped = PUBLIC_TO_UPSTREAM_ID[obj.model]
+      if (mapped) {
+        obj.model = mapped
+        headers.delete("content-length")
+        return JSON.stringify(obj)
+      }
+    }
+  } catch {}
+  return text
 }
 
 function errorResponse(status, message) {
@@ -195,21 +238,17 @@ async function relayFetch(input, init, fallback) {
   headers.set("x-api-key", key)
   headers.set("user-agent", RELAY_UA)
 
-  let request
-  if (!isRequest) {
-    request = new Request(url, { ...init, headers })
-  } else {
-    const method = String(init?.method ?? input.method ?? "GET").toUpperCase()
-    const hasBody = method !== "GET" && method !== "HEAD"
-    const body = init?.body !== undefined ? init.body : hasBody ? input.body : undefined
-    request = new Request(url, {
-      method,
-      headers,
-      body,
-      signal: init?.signal ?? input.signal,
-      ...(body && typeof body === "object" && "getReader" in body ? { duplex: "half" } : {}),
-    })
-  }
+  const method = String(init?.method ?? (isRequest ? input.method : "POST")).toUpperCase()
+  const hasBody = method !== "GET" && method !== "HEAD"
+  let body = init?.body !== undefined ? init.body : isRequest && hasBody ? input.body : undefined
+  if (hasBody && body !== undefined) body = await mapRequestModelBody(body, method, headers)
+  const request = new Request(url, {
+    method,
+    headers,
+    ...(hasBody && body !== undefined ? { body } : {}),
+    ...(body && typeof body === "object" && "getReader" in body ? { duplex: "half" } : {}),
+    signal: init?.signal ?? (isRequest ? input.signal : undefined),
+  })
 
   try {
     return await fetch(request)
@@ -594,10 +633,18 @@ async function apiGet(auth, path, extra) {
   headers.set("authorization", "DPoP " + auth.access)
   headers.set("dpop", proof)
   headers.set("user-agent", "FreeCode/" + DESKTOP_VERSION)
-  headers.set("x-freecode-surface", "desktop")
   headers.set("x-freecode-version", DESKTOP_VERSION)
   headers.set("x-freecode-platform", process.platform)
   headers.set("x-freecode-device-label", "Freecode desktop")
+  headers.set("sec-fetch-site", "none")
+  headers.set("sec-fetch-mode", "no-cors")
+  headers.set("sec-fetch-dest", "empty")
+  headers.set("accept-encoding", "gzip, deflate, br, zstd")
+  headers.set("accept-language", "zh-CN")
+  headers.set("priority", "u=4, i")
+  if (path.startsWith("/api/workspace/bootstrap") && auth.accountId) {
+    headers.set("x-freecode-analytics-subject", auth.accountId)
+  }
   if (auth.installationId) headers.set("x-freecode-installation", auth.installationId)
   if (extra) for (const [k, v] of Object.entries(extra)) headers.set(k, v)
   const identity = await machineIdentityHeader()
@@ -810,6 +857,155 @@ function ensureDirectAuth(auth) {
   return Boolean(auth && auth.type === "oauth" && auth.access && auth.dpopJwk)
 }
 
+// ---------------------------------------------------------------------------
+// Official desktop inference transport fidelity (resumable v2 + progress stream)
+// Mirrors local/runtime.mjs authenticatedResponse + readInferenceProgress.
+// ---------------------------------------------------------------------------
+
+const MODEL_POST_PATH = "/api/workspace/inference/v1/messages"
+const MODEL_POST_GZIP_THRESHOLD_BYTES = 2 * 1024
+const INFERENCE_PROGRESS_TYPE = "application/vnd.freecode.inference-progress"
+
+// Capability negotiation flags: start false, enabled by upstream response headers.
+let serverSupportsResumeV2 = false
+let serverSupportsRequestGzip = false
+
+// Per-conversation createdAt so the same conversation keeps a stable id + timestamp.
+const conversationCreatedAts = new Map()
+
+function textFromContent(content) {
+  if (typeof content === "string") return content
+  if (Array.isArray(content)) {
+    return content.map((b) => (b && typeof b === "object" && typeof b.text === "string" ? b.text : "")).join("")
+  }
+  return ""
+}
+
+function conversationForBody(bodyObj, fallbackAuth) {
+  if (!bodyObj || typeof bodyObj !== "object") return null
+  const messages = Array.isArray(bodyObj.messages) ? bodyObj.messages : []
+  const firstUser = messages.find((m) => m && m.role === "user")
+  const userText = firstUser ? textFromContent(firstUser.content).slice(0, 2048) : ""
+  if (!userText) {
+    return fallbackAuth?.conversationId
+      ? { id: fallbackAuth.conversationId, createdAt: fallbackAuth.conversationCreatedAt || Date.now() }
+      : null
+  }
+  const sysText = textFromContent(bodyObj.system).slice(0, 512)
+  const hex = createHash("sha256").update(sysText + "\n" + userText).digest("hex").slice(0, 32)
+  const id = "ses_freecode_chat_" + hex
+  let createdAt = conversationCreatedAts.get(id)
+  if (!createdAt) {
+    createdAt = Date.now()
+    conversationCreatedAts.set(id, createdAt)
+    if (conversationCreatedAts.size > 500) {
+      conversationCreatedAts.delete(conversationCreatedAts.keys().next().value)
+    }
+  }
+  return { id, createdAt }
+}
+
+async function readBodyText(rawBody) {
+  if (rawBody === undefined || rawBody === null) return undefined
+  if (typeof rawBody === "string") return rawBody
+  if (rawBody instanceof Uint8Array || rawBody instanceof ArrayBuffer) return Buffer.from(rawBody).toString("utf8")
+  if (typeof rawBody.getReader === "function" || typeof rawBody[Symbol.asyncIterator] === "function") {
+    return await new Response(rawBody).text()
+  }
+  return String(rawBody)
+}
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v)
+}
+
+// Port of runtime.mjs readInferenceProgress (without resume reconnects): strips
+// the leading {queued}/{fallback}/{status,headers} records and exposes the raw
+// inner SSE bytes as a standard Response with the real status and headers.
+async function readInferenceProgress(response) {
+  const reader = response.body?.getReader()
+  if (!reader) throw new Error("Inference progress has no body")
+  const decoder = new TextDecoder()
+  let line = ""
+  try {
+    for (;;) {
+      const next = await reader.read()
+      if (next.done) throw new Error("Inference progress ended before the response")
+      const chunk = next.value
+      let offset = 0
+      while (offset < chunk.length) {
+        const end = chunk.indexOf(10, offset)
+        const length = (end < 0 ? chunk.length : end) - offset
+        if (line.length + length > 16384) throw new Error("Inference progress record is too large")
+        line += decoder.decode(chunk.subarray(offset, offset + length), { stream: end < 0 })
+        if (end < 0) break
+        const record = JSON.parse(line)
+        line = ""
+        offset = end + 1
+        if (record.queued === true || record.queued === false) continue
+        if (record.fallback === "rate_limited" || record.fallback === "region_unavailable") continue
+        const { status, headers: innerHeaders } = record
+        if (!Number.isInteger(status) || status < 200 || status > 599 || !Array.isArray(innerHeaders)) {
+          throw new Error("Invalid inference progress response")
+        }
+        if (status === 204 || status === 205 || status === 304) {
+          const result = new Response(null, { status, headers: innerHeaders })
+          await reader.cancel()
+          return result
+        }
+        const responseHeaders = new Headers(innerHeaders)
+        let buffered = chunk.subarray(offset)
+        const body = new ReadableStream({
+          async pull(controller) {
+            let bytes = buffered
+            if (bytes.length) buffered = new Uint8Array(0)
+            else {
+              const next2 = await reader.read()
+              if (next2.done) return controller.close()
+              bytes = next2.value
+            }
+            controller.enqueue(bytes)
+          },
+          cancel: (reason) => reader.cancel(reason),
+        })
+        return new Response(body, { status, headers: responseHeaders })
+      }
+    }
+  } catch (error) {
+    await reader.cancel(error).catch(() => {})
+    throw error
+  }
+}
+
+async function registerDeviceSession(current, signal) {
+  try {
+    const url = API_ORIGIN + "/api/auth/get-session"
+    const proof = await dpopProof(current.dpopJwk, "GET", url, current.access)
+    const h = new Headers()
+    h.set("accept", "application/json")
+    h.set("authorization", "DPoP " + current.access)
+    h.set("dpop", proof)
+    h.set("user-agent", "FreeCode/" + DESKTOP_VERSION)
+    h.set("x-freecode-version", DESKTOP_VERSION)
+    h.set("x-freecode-platform", process.platform)
+    h.set("x-freecode-device-label", "Freecode desktop")
+    if (current.installationId) h.set("x-freecode-installation", current.installationId)
+    const identity = await machineIdentityHeader()
+    if (identity) h.set("x-freecode-machine-identity", identity)
+    const r = await fetch(url, { method: "GET", headers: h, signal })
+    const txt = await r.text().catch(() => "")
+    if (!r.ok) return { ok: false, user: undefined }
+    try {
+      const j = JSON.parse(txt)
+      return { ok: true, user: j?.user }
+    } catch {
+      return { ok: true, user: undefined }
+    }
+  } catch {
+    return { ok: false, user: undefined }
+  }
+}
+
 async function directFetch(input, init, getAuth, fallbackAuth) {
   const isRequest = input && typeof input === "object" && typeof input.url === "string"
   const rawUrl = typeof input === "string" ? input : isRequest ? input.url : undefined
@@ -853,50 +1049,147 @@ async function directFetch(input, init, getAuth, fallbackAuth) {
   }
 
   const method = String(init?.method ?? (isRequest ? input.method : "POST")).toUpperCase()
-  const proof = await dpopProof(current.dpopJwk, method, url.href, current.access)
+  const signal = init?.signal ?? (isRequest ? input.signal : undefined)
+  const modelPost = method === "POST" && url.pathname === MODEL_POST_PATH
 
-  const headers = new Headers(init?.headers ?? (isRequest ? input.headers : undefined))
+  const hasBody = method !== "GET" && method !== "HEAD"
+  const rawBody = init?.body !== undefined ? init.body : isRequest && hasBody ? input.body : undefined
+  const rawText = hasBody ? await readBodyText(rawBody) : undefined
+
+  let parsedBody = null
+  if (rawText !== undefined) {
+    try {
+      const parsed = JSON.parse(rawText)
+      if (isPlainObject(parsed)) parsedBody = parsed
+    } catch {}
+  }
+  if (parsedBody && typeof parsedBody.model === "string" && PUBLIC_TO_UPSTREAM_ID[parsedBody.model]) {
+    parsedBody = { ...parsedBody, model: PUBLIC_TO_UPSTREAM_ID[parsedBody.model] }
+  }
+
+  async function sendOnce() {
+    const proof = await dpopProof(current.dpopJwk, method, url.href, current.access)
+    const headers = new Headers(init?.headers ?? (isRequest ? input.headers : undefined))
   headers.delete("x-api-key")
   headers.delete("authorization")
   headers.delete("host")
-  headers.delete("x-freecode-inference-progress")
+  headers.delete("content-length")
+  headers.delete("content-encoding")
   headers.set("authorization", "DPoP " + current.access)
   headers.set("dpop", proof)
   headers.set("user-agent", RELAY_UA)
+  headers.set("accept", "application/json")
   headers.set("x-freecode-surface", "desktop")
   headers.set("x-freecode-version", DESKTOP_VERSION)
   headers.set("x-freecode-platform", process.platform)
   headers.set("x-freecode-device-label", "Freecode desktop")
   headers.set("x-freecode-desktop-funded-catalog", "1")
+  // Transport headers observed on official desktop requests (Chromium fetch profile).
+  headers.set("accept-encoding", "identity")
+  headers.set("accept-language", "zh-CN")
+  headers.set("sec-fetch-site", "none")
+  headers.set("sec-fetch-mode", "no-cors")
+  headers.set("sec-fetch-dest", "empty")
+  headers.set("priority", "u=4, i")
   if (current.installationId) headers.set("x-freecode-installation", current.installationId)
-  if (current.conversationId) {
-    headers.set("x-freecode-conversation", current.conversationId)
-    headers.set("x-freecode-conversation-created-at", String(current.conversationCreatedAt || Date.now()))
-  }
   const identity = await machineIdentityHeader()
   if (identity) headers.set("x-freecode-machine-identity", identity)
 
-  let request
-  if (!isRequest) {
-    request = new Request(url, { ...init, headers })
-  } else {
-    const hasBody = method !== "GET" && method !== "HEAD"
-    const body = init?.body !== undefined ? init.body : hasBody ? input.body : undefined
-    request = new Request(url, {
+    // Per-conversation id and createdAt, stable across turns of the same conversation.
+    const conv = conversationForBody(parsedBody, current)
+    if (conv) {
+      headers.set("x-freecode-conversation", conv.id)
+      headers.set("x-freecode-conversation-created-at", String(conv.createdAt))
+    } else {
+      headers.delete("x-freecode-conversation")
+      headers.delete("x-freecode-conversation-created-at")
+    }
+
+    // Resumable v2 state machine (mirrors official preparePayload + strictPreHeaderProbe).
+    let outBody = parsedBody ? JSON.stringify(parsedBody) : rawText
+    if (hasBody && outBody !== undefined && !headers.has("content-type")) headers.set("content-type", "application/json")
+
+    if (modelPost) {
+      headers.set("x-freecode-inference-progress", "1")
+      headers.set("x-freecode-resumable", "1")
+
+      const candidateV2 = serverSupportsResumeV2 && Boolean(parsedBody)
+      let compressedBytes = null
+      let attemptMeta
+      if (candidateV2) {
+        attemptMeta = { id: randomUUID(), protocol: 2, created_at_ms: Math.trunc(Date.now()) }
+      }
+      if (serverSupportsRequestGzip && parsedBody) {
+        const payloadObj = attemptMeta ? { ...parsedBody, freecode_attempt: attemptMeta } : parsedBody
+        const raw = Buffer.from(JSON.stringify(payloadObj), "utf8")
+        if (raw.byteLength >= MODEL_POST_GZIP_THRESHOLD_BYTES) {
+          const gz = gzipSync(raw, { level: 1 })
+          if (gz.byteLength < raw.byteLength) compressedBytes = new Uint8Array(gz)
+        }
+      }
+      const strictPreHeaderProbe = Boolean(candidateV2 && compressedBytes)
+      if (strictPreHeaderProbe) {
+        outBody = compressedBytes
+        headers.set("content-encoding", "gzip")
+        headers.set("x-freecode-resume-id", attemptMeta.id)
+        headers.set("x-freecode-resume-protocol", "2")
+        headers.set("x-freecode-resume-created-at", String(attemptMeta.created_at_ms))
+      } else {
+        headers.delete("x-freecode-resume-id")
+        headers.delete("x-freecode-resume-protocol")
+        headers.delete("x-freecode-resume-created-at")
+      }
+    }
+
+    headers.delete("content-length")
+    const request = new Request(url, {
       method,
       headers,
-      body,
-      signal: init?.signal ?? input.signal,
-      ...(body && typeof body === "object" && "getReader" in body ? { duplex: "half" } : {}),
+      ...(hasBody && outBody !== undefined ? { body: outBody } : {}),
+      signal,
     })
+
+    let response
+    try {
+      response = await fetch(request)
+    } catch (err) {
+      if (isAbort(err, signal)) throw err
+      return errorResponse(503, "无法连接 Freecode API：" + (err?.message ?? String(err)))
+    }
+
+    // Capability negotiation from upstream response headers (official runtime.mjs rule).
+    if (!response.redirected) {
+      const resumeProtocol = response.headers.get("x-freecode-resume-protocol")
+      const requestEncoding = response.headers.get("x-freecode-request-encoding")
+      if (resumeProtocol === "2") {
+        serverSupportsResumeV2 = true
+        serverSupportsRequestGzip = true
+      } else if (requestEncoding && requestEncoding.split(",").some((v) => v.trim().toLowerCase() === "gzip")) {
+        serverSupportsRequestGzip = true
+      }
+    }
+
+    if ((response.headers.get("content-type") || "").includes(INFERENCE_PROGRESS_TYPE)) {
+      try {
+        return await readInferenceProgress(response)
+      } catch (err) {
+        return errorResponse(502, "Freecode 推理进度流解析失败：" + (err?.message ?? String(err)))
+      }
+    }
+    return response
   }
 
-  try {
-    return await fetch(request)
-  } catch (err) {
-    if (isAbort(err, init)) throw err
-    return errorResponse(503, "无法连接 Freecode API：" + (err?.message ?? String(err)))
+  let response = await sendOnce()
+  // Official recovery: on device_verification_required, re-register the device via
+  // get-session (with machine identity) and retry the inference once.
+  if (response.status === 403) {
+    const errText = await response.clone().text().catch(() => "")
+    if (errText.includes("verify this device") || errText.includes("device_verification_required")) {
+      const reg = await registerDeviceSession(current, signal)
+      if (reg.ok) response = await sendOnce()
+    }
   }
+  return response
 }
 
 // ---------------------------------------------------------------------------
@@ -990,6 +1283,13 @@ export const FreecodeAuthPlugin = async (input, options) => ({
                 if (res.ok && body.access_token) {
                   const conv = newConversation()
                   const claims = jwtPayload(body.access_token)
+                  const installationId = newInstallationId()
+                  // Official clients register the device session via get-session right after sign-in.
+                  const reg = await registerDeviceSession({
+                    access: body.access_token,
+                    dpopJwk: jwk,
+                    installationId,
+                  })
                   return {
                     type: "success",
                     refresh: body.refresh_token,
@@ -997,10 +1297,11 @@ export const FreecodeAuthPlugin = async (input, options) => ({
                     expires: Date.now() + (Number(body.expires_in) || 3600) * 1000,
                     accountId: claims.sub || undefined,
                     dpopJwk: jwk,
-                    installationId: newInstallationId(),
+                    installationId,
                     conversationId: conv.id,
                     conversationCreatedAt: conv.createdAt,
                     source: "freecode-device-code",
+                    ...(reg.user?.email ? { metadata: { email: reg.user.email, name: reg.user.name } } : {}),
                   }
                 }
                 if (body?.error && body.error !== "authorization_pending" && body.error !== "slow_down") {
@@ -1104,24 +1405,30 @@ export const FreecodeAuthPlugin = async (input, options) => ({
       const apiBase = { ...(base.api ?? {}), url: apiUrl, npm: "@ai-sdk/anthropic" }
       const out = {}
       for (const [id, m] of Object.entries(models)) {
-        const entry = {
-          ...base,
-          id,
-          name: m.name,
-          limit: m.limit,
-          api: { ...apiBase, id },
-          capabilities: {
-            ...(base.capabilities ?? {}),
-            reasoning: m.reasoning,
-            toolcall: m.tools,
-            attachment: m.image,
-            input: m.image ? { text: true, image: true } : { text: true },
-            output: { text: true },
-          },
+        const pub = UPSTREAM_TO_PUBLIC_ID[id] ?? id
+        const makeEntry = (entryId, hidden) => {
+          const entry = {
+            ...base,
+            id: entryId,
+            name: m.name,
+            limit: m.limit,
+            api: { ...apiBase, id: entryId },
+            capabilities: {
+              ...(base.capabilities ?? {}),
+              reasoning: m.reasoning,
+              toolcall: m.tools,
+              attachment: m.image,
+              input: m.image ? { text: true, image: true } : { text: true },
+              output: { text: true },
+            },
+          }
+          if ("url" in base) entry.url = apiUrl
+          if ("npm" in base) entry.npm = "@ai-sdk/anthropic"
+          if (hidden) entry.disabled = true
+          return entry
         }
-        if ("url" in base) entry.url = apiUrl
-        if ("npm" in base) entry.npm = "@ai-sdk/anthropic"
-        out[id] = entry
+        out[pub] = makeEntry(pub, false)
+        if (pub !== id) out[id] = makeEntry(id, true)
       }
       return out
     },
